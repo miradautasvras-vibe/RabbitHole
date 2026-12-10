@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.RabbitHole" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FAF6F0</item>
+        <item name="android:statusBarColor">#FAF6F0</item>
+        <item name="android:navigationBarColor">#F2EAE1</item>
+    </style>
+</resources>
