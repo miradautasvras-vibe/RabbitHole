@@ -237,7 +237,6 @@ data class AlbumTracklist(
     val tracks: List<TrackItem>
 )
 
-// Safe JSON helper so null JSON fields never become literal "null"
 private fun JSONObject.cleanString(key: String): String {
     if (isNull(key)) return ""
     return optString(key, "").trim()
@@ -264,36 +263,61 @@ private fun formatDuration(ms: Long): String {
     return String.format(Locale.US, "%d:%02d", mins, secs)
 }
 
+private class HttpStatusException(val code: Int, val retryAfterSec: Long?) :
+    RuntimeException("HTTP $code")
+
 // Network layer: MusicBrainz + Cover Art Archive + Wikipedia (no API keys needed)
 private object MusicApi {
-    private const val USER_AGENT = "RabbitHoleLog/1.1 (Android; https://github.com/rabbitholelog)"
+    private const val USER_AGENT =
+        "RabbitHoleDiggingLog/1.2 ( rabbithole-android@users.noreply.github.com )"
     private val mbMutex = Mutex()
-    private var lastMbCallAt = 0L
+    private var lastMbFinishedAt = 0L
 
+    private val profileCache = LruCache<String, ArtistFullProfile>(30)
+    private val tracklistCache = LruCache<String, AlbumTracklist>(40)
     private val imageCache = LruCache<String, ImageBitmap>(50)
     private val missingImages = Collections.synchronizedSet(mutableSetOf<String>())
 
     private suspend fun mbGetJson(urlStr: String): JSONObject = withContext(Dispatchers.IO) {
         var lastError: Exception? = null
-        repeat(2) { attempt ->
-            mbMutex.withLock {
+        val backoffDelaysMs = longArrayOf(1800L, 3200L, 5000L)
+
+        for (attempt in 0..3) {
+            val bodyResult = mbMutex.withLock {
                 val now = System.currentTimeMillis()
-                val waitMs = 1100L - (now - lastMbCallAt)
+                val waitMs = 1500L - (now - lastMbFinishedAt)
                 if (waitMs > 0) delay(waitMs)
-                lastMbCallAt = System.currentTimeMillis()
+                try {
+                    Result.success(httpGetString(urlStr))
+                } catch (e: Exception) {
+                    Result.failure(e)
+                } finally {
+                    lastMbFinishedAt = System.currentTimeMillis()
+                }
             }
-            try {
-                val body = httpGetString(urlStr)
-                return@withContext JSONObject(body)
-            } catch (e: Exception) {
-                lastError = e
-                if (attempt == 0) delay(1500L)
+
+            if (bodyResult.isSuccess) {
+                return@withContext JSONObject(bodyResult.getOrThrow())
             }
+
+            val err = bodyResult.exceptionOrNull() as? Exception
+                ?: RuntimeException("MusicBrainz request failed")
+            lastError = err
+
+            val retryable = when (err) {
+                is HttpStatusException -> err.code == 503 || err.code == 429 || err.code >= 500
+                else -> true
+            }
+            if (!retryable || attempt == 3) break
+
+            val retryAfterMs = (err as? HttpStatusException)?.retryAfterSec?.times(1000L)
+            val pauseMs = (retryAfterMs ?: backoffDelaysMs[attempt]).coerceIn(1500L, 10000L)
+            delay(pauseMs)
         }
         throw lastError ?: RuntimeException("MusicBrainz request failed")
     }
 
-    private fun openFollowingRedirects(startUrl: String, timeoutMs: Int = 12000): HttpURLConnection {
+    private fun openFollowingRedirects(startUrl: String, timeoutMs: Int = 14000): HttpURLConnection {
         var currentUrl = startUrl
         repeat(6) {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
@@ -329,7 +353,8 @@ private object MusicApi {
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                throw RuntimeException("HTTP $code")
+                val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                throw HttpStatusException(code, retryAfter)
             }
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
@@ -410,12 +435,43 @@ private object MusicApi {
         return results
     }
 
-    suspend fun fetchArtistProfile(mbid: String): ArtistFullProfile {
-        val artistJson = mbGetJson(
-            "https://musicbrainz.org/ws/2/artist/$mbid?inc=tags+genres+artist-rels+url-rels&fmt=json"
+    private fun parseReleaseGroups(rgArr: JSONArray?): List<ReleaseGroupItem> {
+        val releases = mutableListOf<ReleaseGroupItem>()
+        if (rgArr != null) {
+            for (i in 0 until rgArr.length()) {
+                val rg = rgArr.getJSONObject(i)
+                val secArr = rg.optJSONArray("secondary-types")
+                val secTypes = mutableListOf<String>()
+                if (secArr != null) {
+                    for (s in 0 until secArr.length()) {
+                        val st = secArr.optString(s, "").trim()
+                        if (st.isNotBlank()) secTypes.add(st)
+                    }
+                }
+                releases.add(
+                    ReleaseGroupItem(
+                        id = rg.cleanString("id"),
+                        title = rg.cleanString("title"),
+                        primaryType = rg.cleanString("primary-type"),
+                        secondaryTypes = secTypes,
+                        firstReleaseDate = rg.cleanString("first-release-date")
+                    )
+                )
+            }
+        }
+        return releases.sortedWith(
+            compareByDescending<ReleaseGroupItem> { it.firstReleaseDate.isNotBlank() }
+                .thenByDescending { it.firstReleaseDate }
+                .thenBy { it.title }
         )
-        val rgJson = mbGetJson(
-            "https://musicbrainz.org/ws/2/release-group?artist=$mbid&limit=100&fmt=json"
+    }
+
+    suspend fun fetchArtistProfile(mbid: String): ArtistFullProfile {
+        profileCache.get(mbid)?.let { return it }
+
+        // Single request includes release-groups, tags, genres, member relations, and URLs
+        val artistJson = mbGetJson(
+            "https://musicbrainz.org/ws/2/artist/$mbid?inc=release-groups+tags+genres+artist-rels+url-rels&fmt=json"
         )
 
         val name = artistJson.cleanString("name")
@@ -431,7 +487,6 @@ private object MusicApi {
             .distinct()
             .joinToString(", ")
 
-        // Combine genres + tags sorted by vote count
         val tagScores = linkedMapOf<String, Int>()
         listOf("genres", "tags").forEach { field ->
             val arr = artistJson.optJSONArray(field) ?: return@forEach
@@ -446,7 +501,6 @@ private object MusicApi {
         }
         val tags = tagScores.entries.sortedByDescending { it.value }.take(10).map { it.key }
 
-        // Parse relations (members/projects + URLs)
         val related = mutableListOf<RelatedArtistItem>()
         val links = mutableListOf<ExternalLinkItem>()
         var wikiUrl: String? = null
@@ -525,7 +579,6 @@ private object MusicApi {
             }
         }
 
-        // Deduplicate related artists while preserving distinct roles
         val uniqueRelated = related
             .groupBy { it.id }
             .map { (_, items) ->
@@ -534,41 +587,25 @@ private object MusicApi {
                 first.copy(role = combinedRoles)
             }
 
-        // Parse discography (release groups)
-        val releases = mutableListOf<ReleaseGroupItem>()
-        val rgArr = rgJson.optJSONArray("release-groups")
-        if (rgArr != null) {
-            for (i in 0 until rgArr.length()) {
-                val rg = rgArr.getJSONObject(i)
-                val secArr = rg.optJSONArray("secondary-types")
-                val secTypes = mutableListOf<String>()
-                if (secArr != null) {
-                    for (s in 0 until secArr.length()) {
-                        val st = secArr.optString(s, "").trim()
-                        if (st.isNotBlank()) secTypes.add(st)
-                    }
-                }
-                releases.add(
-                    ReleaseGroupItem(
-                        id = rg.cleanString("id"),
-                        title = rg.cleanString("title"),
-                        primaryType = rg.cleanString("primary-type"),
-                        secondaryTypes = secTypes,
-                        firstReleaseDate = rg.cleanString("first-release-date")
-                    )
+        // Parse embedded release-groups; only fetch full 100-item list if capped at 25
+        val initialReleases = parseReleaseGroups(artistJson.optJSONArray("release-groups"))
+        val finalReleases = if (initialReleases.size >= 25) {
+            try {
+                val rgJson = mbGetJson(
+                    "https://musicbrainz.org/ws/2/release-group?artist=$mbid&limit=100&fmt=json"
                 )
+                val expanded = parseReleaseGroups(rgJson.optJSONArray("release-groups"))
+                if (expanded.isNotEmpty()) expanded else initialReleases
+            } catch (_: Exception) {
+                initialReleases
             }
+        } else {
+            initialReleases
         }
-        val sortedReleases = releases.sortedWith(
-            compareByDescending<ReleaseGroupItem> { it.firstReleaseDate.isNotBlank() }
-                .thenByDescending { it.firstReleaseDate }
-                .thenBy { it.title }
-        )
 
-        // Fetch Wikipedia bio + photo (best-effort, never blocks profile if unavailable)
         val (bio, photoUrl) = fetchWikipediaSummary(name, wikiUrl, wikidataId)
 
-        return ArtistFullProfile(
+        val profile = ArtistFullProfile(
             id = mbid,
             name = name,
             type = type,
@@ -578,10 +615,12 @@ private object MusicApi {
             tags = tags,
             bio = bio,
             photoUrl = photoUrl,
-            releases = sortedReleases,
+            releases = finalReleases,
             relatedArtists = uniqueRelated,
             externalLinks = links.sortedBy { it.label }
         )
+        profileCache.put(mbid, profile)
+        return profile
     }
 
     private suspend fun fetchWikipediaSummary(
@@ -618,7 +657,6 @@ private object MusicApi {
             val extract = json.cleanString("extract")
             val desc = json.cleanString("description").lowercase()
 
-            // If we guessed by artist name, verify the Wikipedia article is actually about music
             if (!usedExactLink) {
                 val musicKeywords = listOf(
                     "band", "musician", "singer", "composer", "duo", "trio", "quartet",
@@ -639,6 +677,8 @@ private object MusicApi {
     }
 
     suspend fun fetchTracklist(releaseGroupId: String): AlbumTracklist {
+        tracklistCache.get(releaseGroupId)?.let { return it }
+
         val json = mbGetJson(
             "https://musicbrainz.org/ws/2/release?release-group=$releaseGroupId&inc=recordings+labels&limit=5&fmt=json"
         )
@@ -682,13 +722,17 @@ private object MusicApi {
             catNo = firstLabel.cleanString("catalog-number")
         }
 
-        return AlbumTracklist(
+        val result = AlbumTracklist(
             releaseTitle = rel.cleanString("title"),
             releaseDate = rel.cleanString("date"),
             label = labelName,
             catalogNumber = catNo,
             tracks = tracks
         )
+        if (tracks.isNotEmpty()) {
+            tracklistCache.put(releaseGroupId, result)
+        }
+        return result
     }
 }
 
@@ -943,6 +987,7 @@ private fun RabbitHoleApp(
     var loadedProfile by remember { mutableStateOf<ArtistFullProfile?>(null) }
     var isLoadingProfile by remember { mutableStateOf(false) }
     var profileError by remember { mutableStateOf<String?>(null) }
+    var reloadNonce by remember { mutableStateOf(0) }
 
     // Album tracklist modal state
     var selectedAlbumForTracks by remember { mutableStateOf<Pair<String, ReleaseGroupItem>?>(null) }
@@ -997,9 +1042,8 @@ private fun RabbitHoleApp(
         }
     }
 
-    // Load artist profile whenever top of stack changes
     val activeArtistId = artistStack.lastOrNull()?.first
-    LaunchedEffect(activeArtistId) {
+    LaunchedEffect(activeArtistId, reloadNonce) {
         if (activeArtistId == null) {
             loadedProfile = null
             profileError = null
@@ -1018,12 +1062,10 @@ private fun RabbitHoleApp(
         }
     }
 
-    // Handle system Back button inside artist stack
     BackHandler(enabled = currentTab == AppTab.EXPLORE && artistStack.isNotEmpty()) {
         artistStack = artistStack.dropLast(1)
     }
 
-    // Handle Share Sheet capture
     LaunchedEffect(incomingSharedText) {
         if (!incomingSharedText.isNullOrBlank()) {
             editingEntry = null
@@ -1210,11 +1252,7 @@ private fun RabbitHoleApp(
                         isLoading = isLoadingProfile,
                         error = profileError,
                         onJumpToStackIndex = { idx -> artistStack = artistStack.take(idx + 1) },
-                        onRetry = {
-                            val top = artistStack.lastOrNull() ?: return@ArtistDetailScreen
-                            artistStack = artistStack.dropLast(1)
-                            artistStack = artistStack + top
-                        },
+                        onRetry = { reloadNonce++ },
                         onSelectRelatedArtist = { rel -> openArtist(rel.id, rel.name) },
                         onSelectAlbum = { artistName, rg ->
                             selectedAlbumForTracks = artistName to rg
@@ -1564,7 +1602,6 @@ private fun ArtistDetailScreen(
     var bioExpanded by remember(profile?.id) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Clickable Rabbit-Hole Breadcrumb Trail when digging > 1 deep
         if (stack.size > 1) {
             Row(
                 modifier = Modifier
@@ -1609,6 +1646,7 @@ private fun ArtistDetailScreen(
                 }
             }
             error != null || profile == null -> {
+                val currentArtistName = stack.lastOrNull()?.second.orEmpty()
                 Box(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
                     contentAlignment = Alignment.Center
@@ -1621,6 +1659,18 @@ private fun ArtistDetailScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = Terracotta, contentColor = Color.White)
                         ) {
                             Text("Retry")
+                        }
+                        if (currentArtistName.isNotBlank()) {
+                            Spacer(Modifier.height(20.dp))
+                            Text(
+                                "Or open $currentArtistName directly on:",
+                                color = TextWarmTaupe,
+                                fontSize = 12.sp
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            ExternalLauncherRow(
+                                onLaunch = { target -> onLaunchExternal(target, currentArtistName, "") }
+                            )
                         }
                     }
                 }
@@ -1639,7 +1689,6 @@ private fun ArtistDetailScreen(
                     contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Header Card: Photo, Metadata, Tags, Bio, Action Row
                     item {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -1750,7 +1799,6 @@ private fun ArtistDetailScreen(
                         }
                     }
 
-                    // Section Selector Tabs (Discography / Members / Links)
                     item {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1788,7 +1836,6 @@ private fun ArtistDetailScreen(
                         }
                     }
 
-                    // Active Section Body
                     when (activeSection) {
                         ArtistSection.DISCOGRAPHY -> {
                             item {
@@ -2230,7 +2277,6 @@ private fun SavedLogScreen(
             )
         }
 
-        // Status filter row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2261,7 +2307,6 @@ private fun SavedLogScreen(
             }
         }
 
-        // Genre filter row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
